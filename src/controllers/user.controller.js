@@ -1,7 +1,9 @@
 const bcrypt = require('bcrypt')
 const jwt = require('jsonwebtoken')
+const { v4: uuidv4 } = require("uuid")
+const { sendVerificationEmail } = require("../services/mailer.service")
 const userModel = require('../models/user.model')
-const {errorHandler, successHandler} = require('../utils/responses')
+const {successHandler, errorHandler} = require('../utils/responses')
 
 const getAllUsers = async (req, res) => {
     
@@ -34,9 +36,9 @@ const getAllUsers = async (req, res) => {
 
 const createUser = async (req, res) => {
     try {
-        const {fullName, email, gender, country, phone, password } = req.body
+        const {fullName, email, password, role } = req.body
 
-        if (!fullName || !email || !gender || !country || !phone || !password) {
+        if (!fullName || !email || !password) {
             return errorHandler(
                 res, 
                 false, 
@@ -46,13 +48,14 @@ const createUser = async (req, res) => {
         const saltRounds = 12
         const hashedPassword = await bcrypt.hash(password, saltRounds)
 
+        const verificationToken = uuidv4()
+
         const createdUser = await userModel.createUser(
             fullName,  
             email,
-            gender,
-            country,
-            phone, 
-            hashedPassword)
+            hashedPassword,
+            role,
+            verificationToken)
 
         if (createdUser.rowCount === 0) {
 
@@ -62,12 +65,18 @@ const createUser = async (req, res) => {
                 400, 
                 "Gagal membuat user")}
 
+        sendVerificationEmail(email, verificationToken)
+        .then((status) => {
+            if (!status) console.log("⚠️ Unable send the verification email to:", email)
+        })
+        .catch((err) => console.error("Send email error:", err))
+
         return successHandler(
             res, 
             true, 
             201, 
-            "Register Success", 
-            {fullName, email, gender, country, phone})
+            "User created successfully. Please check your email to verify your account.", 
+            {fullName, email})
 
     } catch (error) {
 
@@ -81,9 +90,9 @@ const createUser = async (req, res) => {
 const updateUser = async (req, res) => {
     try {
         const {userId} = req.params
-        const {fullName, email, gender, country, phone, password} = req.body 
+        const {fullName, email, password} = req.body 
 
-        if (!fullName || !email || !gender || !country || !phone || !password ) {
+        if (!fullName || !email || !password ) {
 
             return errorHandler(
                 res, 
@@ -94,23 +103,22 @@ const updateUser = async (req, res) => {
         const saltRounds = 12
         const hashedPassword = await bcrypt.hash(password, saltRounds)
 
-        const updatedUser = await userModel.updateUser(fullName, email, gender, country, phone, hashedPassword, userId)
+        const updatedUser = await userModel.updateUser(userId, fullName, email, hashedPassword)
 
-        console.log("data update:", updatedUser)
         if (updatedUser.rowCount === 0) {
 
             return errorHandler(
                 res, 
                 false, 
                 404, 
-                "Gagal update user")}
+                "Gagal membuat user")}
         
         return successHandler(
             res, 
             true, 
             200, 
             "User berhasil diperbarui", 
-            {userId, fullName, email, gender, country, phone})
+            {userId, fullName, email})
 
     } catch (error) {
 
@@ -150,8 +158,7 @@ const deleteUser = async (req, res) => {
             res, 
             true, 
             200, 
-            "User berhasil dihapus",
-            {user})
+            "User berhasil dihapus", {user})
 
     } catch (error) {
 
@@ -194,7 +201,7 @@ const getUserById = async (req, res) => {
 
 const loginUser = async (req, res) => {
     try {
-        const {email, password} = req.body
+        const {email, password, } = req.body
 
         if (!email || !password ) {
             return errorHandler(res, false, 400, "Email dan password wajib diisi")
@@ -206,6 +213,15 @@ const loginUser = async (req, res) => {
             return errorHandler(res, false, 400, "Email atau password salah")
         }
         const foundUser = user[0]
+        
+        if (!foundUser.is_verified) {
+            return errorHandler(
+                res,
+                false,
+                403,
+                "Account not verified. Please check your email to complete the verification."
+            )
+        }
 
         const isMatch = await bcrypt.compare(password, foundUser.password)
 
@@ -214,7 +230,7 @@ const loginUser = async (req, res) => {
         }
 
         const token = jwt.sign(
-            {userId: foundUser.user_id, email : foundUser.email, role: foundUser.role},
+            {userId: foundUser.user_id, email : foundUser.email, role : foundUser.role},
             process.env.JWT_SECRET,
             {expiresIn: process.env.JWT_EXPIRES_IN} 
         )
@@ -223,16 +239,13 @@ const loginUser = async (req, res) => {
             res, 
             true, 
             200, 
-            "Login Success",
+            "Login berhasil",
             {
                 token,
                 user : {
                     userId : foundUser.user_id,
                     fullName : foundUser.fullname,
-                    email : foundUser.email,
-                    gender : foundUser.gender,
-                    country : foundUser.country,
-                    phone : foundUser.phone
+                    email : foundUser.email
                 }
             }
         )
@@ -244,11 +257,91 @@ const loginUser = async (req, res) => {
 
 }
 
+const verifyEmail = async (req, res) => {
+    try {
+        const { token } = req.query
+
+        if (!token) {
+            return errorHandler(
+                res,
+                false,
+                400,
+                "Verification token not found"
+            )
+        }
+
+        const user = await userModel.getUserByVerificationToken(token)
+
+        if (!user || user.length === 0) {
+            return errorHandler(
+                res,
+                false,
+                400,
+                "Invalid Verification Token"
+            )
+        }
+
+        await userModel.verifyUserEmail(token)
+
+        return res.status(200).json({
+            success: true,
+            message: "Email verified successfully"
+        })
+
+    } catch (error) {
+        return errorHandler(
+            res,
+            false,
+            500,
+            `Internal Server Error: ${error.message}`
+        )
+    }
+}
+
+
+const getMe = async (req, res) => {
+    try {
+
+    const userId = req.user.userId;
+
+    const user = await userModel.getUserById(userId)
+    if (!user) {
+        return errorHandler(
+            res,
+            false,
+            404,
+            "User tidak ditemukan"
+        );
+        }
+        
+
+        return successHandler(
+        res,
+        true,
+        200,
+        "Data user login",
+        user
+        );
+
+    } catch (error) {
+        return errorHandler(
+        res,
+        false,
+        500,
+        `Internal Server Error: ${error.message}`
+        );
+    }
+}
+
+
 module.exports = {
     getAllUsers,
     createUser,
     updateUser,
     deleteUser,
     getUserById,
-    loginUser
+    loginUser,
+    verifyEmail,
+    getMe
+
 }
